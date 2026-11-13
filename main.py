@@ -349,7 +349,7 @@ def clean_name(raw_name: str) -> str:
 
 def is_valid_name(raw_name: str) -> bool:
     name = clean_name(raw_name)
-    if not name or len(name) > 50:
+    if not name or len(name) < 2 or len(name) > 50:
         return False
     if not is_latin_letter(name[0]) or not is_latin_letter(name[-1]):
         return False
@@ -395,7 +395,9 @@ def ask_name(label, prompt=None, allow_blank=False):
             continue
 
         cleaned = clean_name(trimmed)
-        if len(cleaned) > 50:
+        if len(cleaned) < 2:
+            print(f"{label} must be at least 2 characters.")
+        elif len(cleaned) > 50:
             print(f"{label} must be 50 characters or fewer.")
         elif not is_valid_name(cleaned):
             print(f"{label} may contain only letters, spaces, hyphens, and apostrophes.")
@@ -1023,12 +1025,33 @@ def delete_customer():
         pause()
 
 
+def view_existing_members():
+    cols = [
+        ("ID", "id", 4),
+        ("Name", lambda c: f"{c.get('first_name', '')} {c.get('last_name', '')}".strip(), 22),
+        ("Phone", lambda c: format_phone_display(c.get("phone")), 11),
+        ("Yearly", lambda c: c.get("yearly_status") or "-", 10),
+        ("Monthly", lambda c: c.get("monthly_status") or "-", 10),
+    ]
+    paginated_view(
+        "EXISTING MEMBERS",
+        lambda: request("GET", "/customers", params={"eligibility": "existing_members"}),
+        cols,
+        empty_message="No existing members found.",
+        width=78,
+    )
+
+
 def customer_management():
     if CURRENT_ROLE == "staff":
-        submenu("CUSTOMER MANAGEMENT", [("View All Customers", view_customers)])
+        submenu("CUSTOMER MANAGEMENT", [
+            ("View All Customers", view_customers),
+            ("View Existing Members", view_existing_members),
+        ])
         return
     submenu("CUSTOMER MANAGEMENT", [
         ("View All Customers", view_customers),
+        ("View Existing Members", view_existing_members),
         ("Update Customer Information", update_customer),
         ("Delete Customer", delete_customer),
     ])
@@ -1227,10 +1250,11 @@ def view_customer_visit_history(customer_id, customer_name):
     visits = request("GET", f"/customers/{customer_id}/visits") or []
     cols = [
         ("ID", "id", 6),
-        ("Check-in Time", "check_in_at", 22),
+        ("Check-in Time", "check_in_at", 20),
+        ("Covered By", lambda row: row.get("covered_by_display") or "Daily Session", 18),
         ("Receipt", lambda row: row.get("receipt_no") or "-", 12),
     ]
-    width = table_width(cols, 66)
+    width = table_width(cols, 72)
     header("VISIT HISTORY", input_screen=False, width=width)
     print(f"Customer: {customer_name}")
     print("-" * width)
@@ -1488,6 +1512,16 @@ def renew_plan(plan_name):
 
     banner = None
     while True:
+        active_plan_mems = request("GET", "/memberships", params={"status": "active", "plan": plan_name})
+        if active_plan_mems:
+            empty_msg = (
+                "All memberships are not yet within the renewal date."
+                if is_yearly else
+                "All monthlies are not yet within the renewal date."
+            )
+        else:
+            empty_msg = f"No {plan_name.lower()}s found to renew."
+
         try:
             customer = select_customer_from_list(
                 title,
@@ -1683,15 +1717,28 @@ def daily_session_flow():
                 pause()
                 continue
             if ov.get("has_gym_access"):
-                header("DAILY SESSION", input_screen=False, width=58)
+                header("DAILY SESSION / CHECK-IN", input_screen=False, width=58)
                 print(f"Customer: {customer_name}")
-                print("This customer already has valid monthly gym access.")
-                print("A daily session is not required.")
+                print(f"Status:   Active Monthly Plan (Covered until {ov.get('monthly_end_date', 'N/A')})")
+                print("Visit is covered by the monthly plan. No fee required.")
                 print("-" * 58)
-                print("[1] Purchase daily session anyway")
-                print("[0] Cancel")
-                if input("Choice: ").strip() != "1":
+                print("[1] Log Visit (Covered by Monthly Plan)")
+                print("[0] Cancel / Back")
+                print("-" * 58)
+                choice = input("Choice: ").strip()
+                if choice == "1":
+                    checkin_res = request("POST", f"/customers/{customer_id}/check-in")
+                    if checkin_res:
+                        header("VISIT LOGGED", input_screen=False, width=58)
+                        print(f"Customer:    {customer_name}")
+                        print(f"Time:        {checkin_res['check_in_at']}")
+                        print(f"Covered By:  {checkin_res['covered_by_display']}")
+                        print(f"Cost:        ₱0.00 (Covered by Monthly Plan)")
+                        print("-" * 58)
+                        print("Visit logged successfully!")
+                        pause()
                     return
+                return
 
         # Resolve the current daily-session product ID instead of assuming a seeded ID.
         daily_products = request("GET", "/products")
@@ -1821,15 +1868,15 @@ def refund_purchase_session():
             return
         eligible = [
             record for record in records
-            if record["record_type"] == "sale" and record["status"] == "Completed"
+            if record["record_type"] == "sale" and record["status"] in ("Completed", "Partially Refunded")
         ]
         total_pages = max(1, (len(eligible) + page_size - 1) // page_size)
         page = min(page, total_pages)
         visible = eligible[(page - 1) * page_size:page * page_size]
 
         header("REFUND PURCHASE / SESSION", input_screen=False, width=width)
-        print("Only completed, unrefunded receipts can be refunded.")
-        print("A full refund is recorded in the database; money must be returned manually.")
+        print("Completed and partially refunded receipts can be refunded.")
+        print("Refunds are recorded in the database; cash or e-wallet transfers must be returned manually.")
         if query:
             print(f"Search filter: {query}")
         print(f"Eligible sales: {len(eligible)}   |   Page {page} of {total_pages}")
@@ -1847,7 +1894,7 @@ def refund_purchase_session():
             controls += "    [<] Previous page    [>] Next page"
         controls += "    [C] Clear search    [0] Back"
         print_controls(controls, width)
-        print()
+        print("-" * width)
         choice = input("Receipt number or choice: ").strip()
         lower = choice.casefold()
         if lower in ("0", "b", "back"):
@@ -1889,23 +1936,136 @@ def refund_purchase_session():
             pause()
             continue
 
-        header("CONFIRM REFUND DETAILS", input_screen=False, width=width)
+        if sale.get("remaining_refundable_cents", 1) <= 0:
+            print("This receipt has already been fully refunded.")
+            pause()
+            continue
+
+        refundable_items = [it for it in sale.get("items", []) if it.get("remaining_quantity", 0) > 0]
+        if not refundable_items:
+            print("All items on this receipt have already been refunded.")
+            pause()
+            continue
+
+        is_single_unit = (len(sale.get("items", [])) == 1 and sale["items"][0].get("quantity", 1) == 1)
+
+        if is_single_unit:
+            header("REFUND ITEM", input_screen=False, width=width)
+        else:
+            header("REFUND OPTIONS", input_screen=False, width=width)
         print(f"Original Receipt:  {sale['receipt_no']}")
         print(f"Customer:          {sale['customer_name']}")
         print(f"Original Payment:  {sale['payment_method']}")
-        print(f"Refund Amount:     {format_currency(sale['total'])}")
-        print("Purchased items:")
-        for item in sale.get("items", []):
-            for line in wrap_cell(f"  {item['quantity']} x {item['item_name']}", width - 2):
-                print(line)
+        print(f"Original Total:    {format_currency(sale['total'])}")
+        if sale.get("refunded_amount_cents", 0) > 0:
+            print(f"Already Refunded:  {format_currency(sale['refunded_amount'])}")
+            print(f"Remaining Total:   {format_currency(sale['remaining_refundable'])}")
         print("-" * width)
-        print("This refunds the entire receipt, not individual items.")
-        if str(sale.get("kind", "")).lower() == "membership":
-            print("The purchased membership/session will be cancelled.")
-        if str(sale.get("kind", "")).lower() == "trainer":
-            print("The corresponding trainer appointment will be cancelled.")
-        print("Attendance records remain as historical records.")
-        print("This does NOT send money automatically to a payment provider.")
+        print("Purchased Items:")
+        print(f"  {'#':<3} {'Item':<34} {'Unit Paid':<14} {'Bought':<8} {'Refunded':<10} {'Remaining':<10}")
+        print("  " + "-" * (width - 4))
+        for idx, it in enumerate(sale.get("items", []), 1):
+            print(f"  [{idx}] {it['item_name']:<34} {format_currency(it['unit_paid']):<14} {it['quantity']:<8} {it.get('already_refunded_quantity', 0):<10} {it.get('remaining_quantity', 0):<10}")
+        print("-" * width)
+        if is_single_unit:
+            print("[1] Refund Item")
+            print("-" * width)
+            print("[0] Back")
+            print("-" * width)
+            mode = input("Choice: ").strip().lower()
+            if mode in ("0", "b", "back"):
+                continue
+            if mode != "1":
+                print("Invalid choice.")
+                pause()
+                continue
+            it = refundable_items[0]
+            selected_items = [{
+                "sale_item_id": it["id"],
+                "quantity": 1,
+                "item_name": it["item_name"],
+                "unit_paid": it["unit_paid"],
+                "unit_paid_cents": it.get("unit_paid_cents", 0),
+                "remaining_quantity": 1,
+                "remaining_amount": it.get("remaining_amount"),
+            }]
+        else:
+            print("[1] Partial Refund (Choose items and quantities)")
+            print("[2] Full Refund (Refund all remaining refundable items)")
+            print("-" * width)
+            print("[0] Back")
+            print("-" * width)
+            mode = input("Choice: ").strip().lower()
+            if mode in ("0", "b", "back"):
+                continue
+
+            selected_items = []
+            if mode == "1":
+                header("SELECT ITEMS TO REFUND", input_screen=False, width=width)
+                print("Enter the quantity to refund for each item (press Enter or 0 to skip).")
+                print("-" * width)
+                for it in refundable_items:
+                    rem_q = it["remaining_quantity"]
+                    while True:
+                        prompt_msg = f"Quantity for '{it['item_name']}' [0-{rem_q}, Enter=0]: "
+                        val = input(prompt_msg).strip()
+                        if val in ("", "0"):
+                            break
+                        try:
+                            q = int(val)
+                            if q < 0:
+                                print("  Quantity cannot be negative.")
+                                continue
+                            if q > rem_q:
+                                print(f"  Cannot exceed remaining refundable quantity ({rem_q}).")
+                                continue
+                            selected_items.append({
+                                "sale_item_id": it["id"],
+                                "quantity": q,
+                                "item_name": it["item_name"],
+                                "unit_paid": it["unit_paid"],
+                                "unit_paid_cents": it.get("unit_paid_cents", 0),
+                                "remaining_quantity": rem_q,
+                                "remaining_amount": it.get("remaining_amount"),
+                            })
+                            break
+                        except ValueError:
+                            print("  Enter a valid whole number.")
+                if not selected_items:
+                    print("No items were selected for refund.")
+                    pause()
+                    continue
+            elif mode == "2":
+                for it in refundable_items:
+                    selected_items.append({
+                        "sale_item_id": it["id"],
+                        "quantity": it["remaining_quantity"],
+                        "item_name": it["item_name"],
+                        "unit_paid": it["unit_paid"],
+                        "unit_paid_cents": it.get("unit_paid_cents", 0),
+                        "remaining_quantity": it["remaining_quantity"],
+                        "remaining_amount": it.get("remaining_amount"),
+                    })
+            else:
+                print("Invalid choice.")
+                pause()
+                continue
+
+        header("CONFIRM REFUND SUMMARY", input_screen=False, width=width)
+        print(f"Original Receipt:  {sale['receipt_no']}")
+        print(f"Customer:          {sale['customer_name']}")
+        print("-" * width)
+        print("Items to Refund:")
+        refund_preview_cents = 0
+        for it in selected_items:
+            if it["quantity"] == it["remaining_quantity"] and it.get("remaining_amount"):
+                line_cents = int(Decimal(str(it["remaining_amount"]).replace(",", "").strip()) * 100)
+            else:
+                line_cents = it["unit_paid_cents"] * it["quantity"]
+            refund_preview_cents += line_cents
+            print(f"  {it['quantity']} x {it['item_name']:<30} @ {format_currency(it['unit_paid'])} each = {format_currency(line_cents / 100)}")
+        print("-" * width)
+        print(f"Total Refund Amount: {format_currency(refund_preview_cents / 100)}")
         print("-" * width)
 
         try:
@@ -1919,24 +2079,34 @@ def refund_purchase_session():
             continue
 
         print(f"Refund method:  {method}")
-        print(f"Refund amount:  {format_currency(sale['total'])}")
+        print(f"Refund amount:  {format_currency(refund_preview_cents / 100)}")
         print("Return this amount to the customer manually before confirming.")
-        if not confirm("Have you issued this full refund? (Y/N, 0 to cancel): "):
+        if not confirm("Have you issued this refund? (Y/N, 0 to cancel): "):
             continue
-        result = request("POST", f"/sales/{selected['record_id']}/refund", {
+
+        payload = {
             "reason": reason,
             "refund_method": method,
-        })
+            "cashier": CURRENT_USER or "Staff",
+            "items": [{"sale_item_id": it["sale_item_id"], "quantity": it["quantity"]} for it in selected_items],
+        }
+        result = request("POST", f"/sales/{selected['record_id']}/refund", payload)
         if not result:
             pause()
             continue
+
         header("REFUND RECORDED", input_screen=False, width=width)
         print(f"Refund No.:       {result['refund_no']}")
         print(f"Original Receipt: {result['receipt_no']}")
         print(f"Amount:           {format_currency(result['amount'])}")
         print(f"Method:           {result['method']}")
         print(f"Reason:           {result['reason']}")
+        print(f"Cashier:          {result.get('cashier', CURRENT_USER or 'Staff')}")
         print(f"Date:             {result['created_at']}")
+        if result.get("items"):
+            print("Refunded items:")
+            for rit in result["items"]:
+                print(f"  {rit['quantity']} x {rit['item_name']} ({format_currency(rit['amount'])})")
         print("-" * width)
         print("Manual refund acknowledged and recorded in the refund ledger.")
         print("No payment-provider transfer was performed by this system.")
@@ -1965,10 +2135,11 @@ def refund_history():
             ("Date", lambda row: row["created_at"][:16], 16),
             ("Amount", lambda row: format_currency(row["amount"]), 12, "right"),
             ("Method", "method", 10),
+            ("Cashier", lambda row: row.get("cashier") or "-", 10),
         ],
         empty_message="No refunds have been recorded.",
         sort_key=None,
-        width=92,
+        width=104,
     )
 
 
@@ -2718,6 +2889,10 @@ def identify_trainer_customer():
         parts = full_name.split(" ", 1)
         if len(parts) != 2 or not parts[1].strip():
             print("Enter both the first and last name.")
+            pause()
+            continue
+        if len(parts[0]) < 2 or len(parts[1].strip()) < 2:
+            print("First and last names must each be at least 2 characters.")
             pause()
             continue
 

@@ -347,12 +347,39 @@ def enrich_customers(db, records):
             (record["id"],)
         ).fetchone()[0]
         record["last_visit"] = last_visit[:10] if last_visit else None
+        today_date = ph_today()
         record["can_register_yearly"] = (y_status == "None")
         record["can_register_monthly"] = (m_status == "None")
-        record["can_renew_yearly"] = (y_status in ("Active", "Expired") and not y_waiting)
-        record["can_renew_monthly"] = (m_status in ("Active", "Expired") and not m_waiting)
+
+        can_renew_y = False
+        if y_status == "Active" and y_end and not y_waiting:
+            days_y = (date.fromisoformat(y_end) - today_date).days
+            if 0 <= days_y <= 21:
+                can_renew_y = True
+        record["can_renew_yearly"] = can_renew_y
+
+        can_renew_m = False
+        if m_status == "Active" and m_end and not m_waiting:
+            days_m = (date.fromisoformat(m_end) - today_date).days
+            if 0 <= days_m <= 7:
+                can_renew_m = True
+        record["can_renew_monthly"] = can_renew_m
+
         record["is_active_yearly"] = (y_status == "Active")
         record["is_non_yearly"] = (y_status != "Active")
+
+        has_purchased_plan = bool(db.execute(
+            """SELECT 1 FROM memberships
+               WHERE customer_id = ? AND cancelled_at IS NULL
+               AND plan IN ('Yearly membership', 'Monthly session', 'Member session, monthly')
+               LIMIT 1""",
+            (record["id"],)
+        ).fetchone())
+        record["is_existing_member"] = bool(
+            has_purchased_plan and
+            y_status != "Active" and
+            m_status != "Active"
+        )
         has_payments = bool(db.execute(
             "SELECT 1 FROM payments WHERE customer_id = ? LIMIT 1",
             (record["id"],)
@@ -409,6 +436,8 @@ def list_customers(first_name: str = "", last_name: str = "", search: str = "", 
             "renew_monthly": "can_renew_monthly",
             "active_yearly": "is_active_yearly",
             "non_yearly": "is_non_yearly",
+            "existing_members": "is_existing_member",
+            "existing_member": "is_existing_member",
             "delete": "can_delete",
         }
         if eligibility in filter_map:
@@ -434,7 +463,9 @@ def check_customers_exist(eligibility: str = ""):
                 "renew_yearly": "can_renew_yearly",
                 "renew_monthly": "can_renew_monthly",
                 "active_yearly": "is_active_yearly",
-            "non_yearly": "is_non_yearly",
+                "non_yearly": "is_non_yearly",
+                "existing_members": "is_existing_member",
+                "existing_member": "is_existing_member",
                 "delete": "can_delete",
             }
             if eligibility in filter_map:
@@ -562,14 +593,58 @@ def get_customer_sales(customer_id: int):
 def get_customer_visits(customer_id: int):
     with connect() as db:
         require_record(db, "customers", customer_id)
-        visits = rows(db.execute("""
+        visit_rows = rows(db.execute("""
             SELECT v.*, s.receipt_no
             FROM visits v
             LEFT JOIN sales s ON s.id = v.sale_id
             WHERE v.customer_id = ?
-            ORDER BY v.check_in_at DESC
+            ORDER BY v.check_in_at DESC, v.id DESC
         """, (customer_id,)))
-        return visits
+        for v in visit_rows:
+            cb = v.get("covered_by") or ("daily_session" if v.get("sale_id") else "monthly")
+            v["covered_by"] = cb
+            if cb == "monthly":
+                v["covered_by_display"] = "Monthly Session"
+            elif cb == "membership":
+                v["covered_by_display"] = "Membership"
+            else:
+                v["covered_by_display"] = "Daily Session"
+        return visit_rows
+
+
+@app.post("/customers/{customer_id}/check-in", status_code=201)
+def check_in_customer(customer_id: int):
+    """Log a gym visit for a customer with an active monthly session without creating a sale."""
+    with connect() as db:
+        require_record(db, "customers", customer_id)
+        cust = db.execute("SELECT first_name, last_name FROM customers WHERE id = ?", (customer_id,)).fetchone()
+        customer_name = f"{cust['first_name']} {cust['last_name']}".strip()
+        mem_sum = membership_summary(db, customer_id)
+
+        if mem_sum["monthly_status"] != "Active":
+            raise HTTPException(
+                400,
+                f"Customer {customer_name} does not have an active monthly plan ({mem_sum['monthly_label']}). A daily session purchase is required."
+            )
+
+        now_str = ph_now().strftime("%Y-%m-%d %H:%M:%S")
+        cur = db.execute("""
+            INSERT INTO visits (customer_id, check_in_at, used, sale_id, covered_by)
+            VALUES (?, ?, '1', NULL, 'monthly')
+        """, (customer_id, now_str))
+        visit_id = cur.lastrowid
+
+        return {
+            "id": visit_id,
+            "customer_id": customer_id,
+            "customer_name": customer_name,
+            "check_in_at": now_str,
+            "covered_by": "monthly",
+            "covered_by_display": "Monthly Session",
+            "sale_id": None,
+            "receipt_no": None,
+            "message": "Visit logged. Covered by active monthly session.",
+        }
 @app.put("/customers/{customer_id}")
 def update_customer(customer_id: int, data: Customer):
     with connect() as db:
@@ -702,15 +777,41 @@ def create_membership(data: MembershipRegistration):
                     quantity, line_amount_cents, discount_cents
                 ) VALUES (?, ?, ?, ?, ?, 1, ?, 0)
             """, (sale_id, prod_id, data.plan, prod_cat, price_cents, price_cents))
-        cursor = db.execute(
-            """INSERT INTO memberships
-               (customer_id, plan, start_date, end_date, sale_id, amount_cents, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (customer_id, data.plan,
-             data.start_date.isoformat(), data.end_date.isoformat(),
-             sale_id, total_cents, created_at_str)
-        )
-        membership_id = cursor.lastrowid
+
+        if data.plan in ("Monthly session", "Member session, monthly"):
+            existing_record = db.execute(
+                """SELECT id FROM memberships
+                   WHERE customer_id = ? AND plan IN ('Monthly session', 'Member session, monthly')
+                   ORDER BY id DESC LIMIT 1""",
+                (customer_id,)
+            ).fetchone()
+        else:
+            existing_record = db.execute(
+                """SELECT id FROM memberships
+                   WHERE customer_id = ? AND plan = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (customer_id, data.plan)
+            ).fetchone()
+
+        if existing_record:
+            membership_id = existing_record["id"]
+            db.execute(
+                """UPDATE memberships
+                   SET start_date = ?, end_date = ?, sale_id = ?, amount_cents = ?, cancelled_at = NULL, created_at = ?
+                   WHERE id = ?""",
+                (data.start_date.isoformat(), data.end_date.isoformat(),
+                 sale_id, total_cents, created_at_str, membership_id)
+            )
+        else:
+            cursor = db.execute(
+                """INSERT INTO memberships
+                   (customer_id, plan, start_date, end_date, sale_id, amount_cents, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (customer_id, data.plan,
+                 data.start_date.isoformat(), data.end_date.isoformat(),
+                 sale_id, total_cents, created_at_str)
+            )
+            membership_id = cursor.lastrowid
         p_cur = db.execute(
             """INSERT INTO payments
                (customer_id, description, amount_cents, method, created_at)
@@ -766,6 +867,19 @@ def renew_membership_record(data: Membership):
         has_waiting = any(m["start_date"] > today_str for m in plan_mems)
         if has_waiting:
             raise HTTPException(409, f"Customer already has a waiting renewal for {data.plan}.")
+        active_mems = [m for m in plan_mems if m["start_date"] <= today_str <= m["end_date"]]
+        if not active_mems:
+            raise HTTPException(400, f"Customer has no active {data.plan} eligible for renewal.")
+        latest_active = max(active_mems, key=lambda m: (m["end_date"], m["id"]))
+        active_end_dt = date.fromisoformat(latest_active["end_date"])
+        today_dt = ph_today()
+        days_to_expiry = (active_end_dt - today_dt).days
+        max_window = 7 if data.plan in ("Monthly session", "Member session, monthly") else 21
+        if not (0 <= days_to_expiry <= max_window):
+            raise HTTPException(
+                400,
+                f"Renewal for {data.plan} is only allowed within {max_window} days of expiry (expires in {days_to_expiry} days)."
+            )
         total_cents = price_cents
         subtotal_cents = price_cents
         discount_cents = 0
@@ -804,15 +918,41 @@ def renew_membership_record(data: Membership):
                     quantity, line_amount_cents, discount_cents
                 ) VALUES (?, ?, ?, ?, ?, 1, ?, 0)
             """, (sale_id, prod_id, data.plan, prod_cat, price_cents, price_cents))
-        cursor = db.execute(
-            """INSERT INTO memberships
-               (customer_id, plan, start_date, end_date, sale_id, amount_cents, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (data.customer_id, data.plan,
-             data.start_date.isoformat(), data.end_date.isoformat(),
-             sale_id, total_cents, created_at_str)
-        )
-        membership_id = cursor.lastrowid
+
+        if data.plan in ("Monthly session", "Member session, monthly"):
+            existing_record = db.execute(
+                """SELECT id FROM memberships
+                   WHERE customer_id = ? AND plan IN ('Monthly session', 'Member session, monthly')
+                   ORDER BY id DESC LIMIT 1""",
+                (data.customer_id,)
+            ).fetchone()
+        else:
+            existing_record = db.execute(
+                """SELECT id FROM memberships
+                   WHERE customer_id = ? AND plan = ?
+                   ORDER BY id DESC LIMIT 1""",
+                (data.customer_id, data.plan)
+            ).fetchone()
+
+        if existing_record:
+            membership_id = existing_record["id"]
+            db.execute(
+                """UPDATE memberships
+                   SET start_date = ?, end_date = ?, sale_id = ?, amount_cents = ?, cancelled_at = NULL, created_at = ?
+                   WHERE id = ?""",
+                (data.start_date.isoformat(), data.end_date.isoformat(),
+                 sale_id, total_cents, created_at_str, membership_id)
+            )
+        else:
+            cursor = db.execute(
+                """INSERT INTO memberships
+                   (customer_id, plan, start_date, end_date, sale_id, amount_cents, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (data.customer_id, data.plan,
+                 data.start_date.isoformat(), data.end_date.isoformat(),
+                 sale_id, total_cents, created_at_str)
+            )
+            membership_id = cursor.lastrowid
         p_cur = db.execute(
             """INSERT INTO payments
                (customer_id, description, amount_cents, method, created_at)
@@ -831,37 +971,46 @@ def renew_membership_record(data: Membership):
 @app.get("/memberships")
 def list_memberships(status: str = "all", plan: str = ""):
     status = status.strip().lower()
-    if status not in ("all", "active", "expired", "upcoming"):
+    if status not in ("all", "active", "expired", "upcoming", "cancelled"):
         raise HTTPException(422, "Invalid membership status")
     today = ph_today().isoformat()
     with connect() as db:
         if plan:
             if plan.lower() in ("monthly session", "member session, monthly"):
-                records = rows(db.execute("""
+                raw_records = rows(db.execute("""
                     SELECT m.*, (c.first_name || ' ' || c.last_name) AS customer_name
                     FROM memberships m
                     JOIN customers c ON c.id = m.customer_id
                     WHERE m.plan IN ('Monthly session', 'Member session, monthly')
-                    ORDER BY m.customer_id ASC, m.start_date ASC, m.id ASC
+                    ORDER BY m.customer_id ASC, m.id DESC
                 """))
             else:
-                records = rows(db.execute("""
+                raw_records = rows(db.execute("""
                     SELECT m.*, (c.first_name || ' ' || c.last_name) AS customer_name
                     FROM memberships m
                     JOIN customers c ON c.id = m.customer_id
                     WHERE m.plan = ?
-                    ORDER BY m.customer_id ASC, m.start_date ASC, m.id ASC
+                    ORDER BY m.customer_id ASC, m.id DESC
                 """, (plan,)))
         else:
-            records = rows(db.execute("""
+            raw_records = rows(db.execute("""
                 SELECT m.*, (c.first_name || ' ' || c.last_name) AS customer_name
                 FROM memberships m
                 JOIN customers c ON c.id = m.customer_id
                 ORDER BY m.customer_id ASC,
                          CASE WHEN m.plan = 'Yearly membership' THEN 0 ELSE 1 END ASC,
-                         m.start_date ASC,
-                         m.id ASC
+                         m.id DESC
             """))
+
+    seen = set()
+    records = []
+    for r in raw_records:
+        plan_key = "Monthly" if r["plan"] in ("Monthly session", "Member session, monthly") else r["plan"]
+        key = (r["customer_id"], plan_key)
+        if key not in seen:
+            seen.add(key)
+            records.append(r)
+
     for record in records:
         record["status"] = (
             "Cancelled" if record.get("cancelled_at")
@@ -872,6 +1021,21 @@ def list_memberships(status: str = "all", plan: str = ""):
     if status == "all":
         return records
     return [r for r in records if r["status"].lower() == status]
+
+
+@app.post("/memberships/{membership_id}/cancel")
+def cancel_membership_record(membership_id: int):
+    with connect() as db:
+        mem = require_record(db, "memberships", membership_id)
+        now_str = ph_now().strftime("%Y-%m-%d %H:%M:%S")
+        db.execute("UPDATE memberships SET cancelled_at = ? WHERE id = ?", (now_str, membership_id))
+        updated = require_record(db, "memberships", membership_id)
+        return {
+            "id": membership_id,
+            "status": "Cancelled",
+            "cancelled_at": now_str,
+            **dict(updated)
+        }
 @app.put("/memberships/{membership_id}")
 def renew_membership(membership_id: int, data: Membership):
     if data.end_date < data.start_date:
@@ -1392,12 +1556,31 @@ def create_purchase(data: Purchase):
 def next_receipt_no(db):
     last_id = db.execute("SELECT COALESCE(MAX(id), 0) FROM sales").fetchone()[0]
     return f"R-{last_id + 1:06d}"
+def refund_rows_for_sale(db, sale_id):
+    return rows(db.execute("SELECT * FROM refunds WHERE sale_id = ? ORDER BY id ASC", (sale_id,)))
+
+
 def refund_row_for_sale(db, sale_id):
     return db.execute(
-        "SELECT * FROM refunds WHERE sale_id = ?", (sale_id,)
+        "SELECT * FROM refunds WHERE sale_id = ? ORDER BY id DESC LIMIT 1", (sale_id,)
     ).fetchone()
+
+
 def display_sale_status(db, sale_id, stored_status):
-    return "Refunded" if stored_status == "Completed" and refund_row_for_sale(db, sale_id) else stored_status
+    if stored_status == "Voided":
+        return "Voided"
+    ref_cents = db.execute("SELECT COALESCE(SUM(amount_cents), 0) FROM refunds WHERE sale_id = ?", (sale_id,)).fetchone()[0]
+    total_row = db.execute("SELECT total_cents FROM sales WHERE id = ?", (sale_id,)).fetchone()
+    if not total_row:
+        return stored_status
+    total_cents = total_row["total_cents"]
+    if ref_cents >= total_cents:
+        return "Refunded"
+    if ref_cents > 0:
+        return "Partially Refunded"
+    return stored_status
+
+
 def format_refund(db, refund_id):
     refund = db.execute("""
         SELECT r.*, s.receipt_no, s.customer_id, s.customer_name,
@@ -1410,21 +1593,35 @@ def format_refund(db, refund_id):
     record = dict(refund)
     record["refund_no"] = f"REF-{record['id']:06d}"
     record["amount"] = money(record.pop("amount_cents"))
+    record["cashier"] = record.get("cashier") or "Staff"
+    items = rows(db.execute("SELECT * FROM refund_items WHERE refund_id = ? ORDER BY id ASC", (refund_id,)))
+    for it in items:
+        it["amount"] = money(it.pop("amount_cents"))
+    record["items"] = items
     return record
+
+
 def get_sale_formatted(db, sale_id: int):
     sale = db.execute("SELECT * FROM sales WHERE id=?", (sale_id,)).fetchone()
     if not sale:
         raise HTTPException(404, f"There is no sale record with ID {sale_id} right now.")
     sale = dict(sale)
-    refund = refund_row_for_sale(db, sale_id)
-    if refund is not None and sale["status"] == "Completed":
-        sale["status"] = "Refunded"
-        sale["refund_id"] = refund["id"]
-        sale["refund_no"] = f"REF-{refund['id']:06d}"
-        sale["refunded_at"] = refund["created_at"]
-        sale["refund_reason"] = refund["reason"]
-        sale["refund_method"] = refund["method"]
-        sale["refunded_amount"] = money(refund["amount_cents"])
+    sale["status"] = display_sale_status(db, sale_id, sale["status"])
+    refund_rows = rows(db.execute("SELECT * FROM refunds WHERE sale_id = ? ORDER BY id ASC", (sale_id,)))
+    total_ref_cents = sum(r["amount_cents"] for r in refund_rows)
+    sale["refunded_amount_cents"] = total_ref_cents
+    sale["refunded_amount"] = money(total_ref_cents)
+    remaining_cents = max(0, sale["total_cents"] - total_ref_cents)
+    sale["remaining_refundable_cents"] = remaining_cents
+    sale["remaining_refundable"] = money(remaining_cents)
+    if refund_rows:
+        latest_refund = refund_rows[-1]
+        sale["refund_id"] = latest_refund["id"]
+        sale["refund_no"] = f"REF-{latest_refund['id']:06d}"
+        sale["refunded_at"] = latest_refund["created_at"]
+        sale["refund_reason"] = latest_refund["reason"]
+        sale["refund_method"] = latest_refund["method"]
+        sale["refund_cashier"] = latest_refund.get("cashier") or "Staff"
     items = rows(db.execute("SELECT * FROM sale_items WHERE sale_id=?", (sale_id,)))
     sale["total"] = money(sale.pop("total_cents"))
     sale["amount_tendered"] = money(sale.pop("amount_tendered_cents"))
@@ -1432,7 +1629,22 @@ def get_sale_formatted(db, sale_id: int):
     sale["subtotal"] = money(sale.pop("subtotal_cents") if sale.get("subtotal_cents") is not None else 0)
     sale["discount"] = money(sale.pop("discount_cents") if sale.get("discount_cents") is not None else 0)
     for it in items:
+        it_ref = db.execute("""
+            SELECT COALESCE(SUM(quantity), 0) AS ref_qty, COALESCE(SUM(amount_cents), 0) AS ref_cents
+            FROM refund_items WHERE sale_item_id = ?
+        """, (it["id"],)).fetchone()
+        already_qty = it_ref["ref_qty"]
+        already_cents = it_ref["ref_cents"]
+        rem_qty = max(0, it["quantity"] - already_qty)
+        rem_cents = max(0, it["line_amount_cents"] - already_cents)
+        unit_paid_cents = it["line_amount_cents"] // it["quantity"] if it["quantity"] > 0 else 0
         it["unit_price"] = money(it.pop("unit_price_cents"))
+        it["unit_paid"] = money(unit_paid_cents)
+        it["unit_paid_cents"] = unit_paid_cents
+        it["already_refunded_quantity"] = already_qty
+        it["remaining_quantity"] = rem_qty
+        it["already_refunded_amount"] = money(already_cents)
+        it["remaining_amount"] = money(rem_cents)
         it["line_amount"] = money(it.pop("line_amount_cents"))
         it["discount"] = money(it.pop("discount_cents") if it.get("discount_cents") is not None else 0)
     sale["items"] = items
@@ -1519,8 +1731,8 @@ def create_daily_session(data: DailySessionCreate):
             ))
         if data.customer_id is not None:
             db.execute("""
-                INSERT INTO visits (customer_id, check_in_at, used, sale_id)
-                VALUES (?, ?, 1, ?)
+                INSERT INTO visits (customer_id, check_in_at, used, sale_id, covered_by)
+                VALUES (?, ?, '1', ?, 'daily_session')
             """, (data.customer_id, created_at_str, sale_id))
         res = get_sale_formatted(db, sale_id)
         res["checked_in"] = data.customer_id is not None
@@ -1579,9 +1791,11 @@ def list_sales(search: str = "", status: str = "", date: str = ""):
     if status.strip():
         wanted = status.strip()
         if wanted == "Refunded":
-            query += " AND status = 'Completed' AND EXISTS (SELECT 1 FROM refunds r WHERE r.sale_id = sales.id)"
+            query += " AND status = 'Completed' AND (SELECT COALESCE(SUM(amount_cents), 0) FROM refunds r WHERE r.sale_id = sales.id) >= sales.total_cents"
+        elif wanted == "Partially Refunded":
+            query += " AND status = 'Completed' AND (SELECT COALESCE(SUM(amount_cents), 0) FROM refunds r WHERE r.sale_id = sales.id) > 0 AND (SELECT COALESCE(SUM(amount_cents), 0) FROM refunds r WHERE r.sale_id = sales.id) < sales.total_cents"
         elif wanted == "Completed":
-            query += " AND status = 'Completed' AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.sale_id = sales.id)"
+            query += " AND status = 'Completed' AND (SELECT COALESCE(SUM(amount_cents), 0) FROM refunds r WHERE r.sale_id = sales.id) = 0"
         else:
             query += " AND status = ?"
             params.append(wanted)
@@ -1630,7 +1844,7 @@ def get_refund(refund_id: int):
         return format_refund(db, refund_id)
 @app.post("/sales/{sale_id}/refund", status_code=201)
 def refund_sale(sale_id: int, data: RefundCreate):
-    """Record a full manual refund; never initiate external cash or e-wallet transfers."""
+    """Record a manual refund (partial or full); never initiate external cash or e-wallet transfers."""
     reason = data.reason.strip()
     if len(reason) < 3:
         raise HTTPException(422, "Provide a reason of at least 3 characters.")
@@ -1638,30 +1852,117 @@ def refund_sale(sale_id: int, data: RefundCreate):
         sale = db.execute("SELECT * FROM sales WHERE id = ?", (sale_id,)).fetchone()
         if sale is None:
             raise HTTPException(404, "Sale not found.")
-        previous = refund_row_for_sale(db, sale_id)
-        if previous is not None:
-            raise HTTPException(409, f"Sale was already refunded ({format_refund(db, previous['id'])['refund_no']}).")
-        if sale["status"] != "Completed":
-            raise HTTPException(409, "Only completed, unrefunded sales can be refunded.")
-        amount = sale["total_cents"]
-        if amount <= 0:
-            raise HTTPException(422, "Sale has no refundable amount.")
+        if sale["status"] == "Voided":
+            raise HTTPException(409, "Voided sales cannot be refunded.")
+
+        sale_items = rows(db.execute("SELECT * FROM sale_items WHERE sale_id = ? ORDER BY id ASC", (sale_id,)))
+        if not sale_items:
+            raise HTTPException(422, "Sale has no items.")
+
+        item_stats = {}
+        for si in sale_items:
+            ref_stats = db.execute("""
+                SELECT COALESCE(SUM(quantity), 0) AS ref_qty, COALESCE(SUM(amount_cents), 0) AS ref_amt
+                FROM refund_items WHERE sale_item_id = ?
+            """, (si["id"],)).fetchone()
+            already_qty = ref_stats["ref_qty"]
+            already_amt = ref_stats["ref_amt"]
+            rem_qty = max(0, si["quantity"] - already_qty)
+            rem_amt = max(0, si["line_amount_cents"] - already_amt)
+            unit_paid = si["line_amount_cents"] // si["quantity"] if si["quantity"] > 0 else 0
+            item_stats[si["id"]] = {
+                "sale_item": si,
+                "already_qty": already_qty,
+                "already_amt": already_amt,
+                "rem_qty": rem_qty,
+                "rem_amt": rem_amt,
+                "unit_paid": unit_paid,
+            }
+
+        total_rem_qty = sum(s["rem_qty"] for s in item_stats.values())
+        if total_rem_qty <= 0:
+            raise HTTPException(409, "Sale was already fully refunded.")
+
+        items_to_refund = []
+        if data.items is None or len(data.items) == 0:
+            for si_id, st in item_stats.items():
+                if st["rem_qty"] > 0:
+                    items_to_refund.append({
+                        "sale_item_id": si_id,
+                        "quantity": st["rem_qty"],
+                        "amount_cents": st["rem_amt"],
+                        "sale_item": st["sale_item"],
+                    })
+        else:
+            for req_it in data.items:
+                si_id = req_it.sale_item_id
+                qty = req_it.quantity
+                if si_id not in item_stats:
+                    raise HTTPException(422, f"Sale item {si_id} does not belong to sale {sale_id}.")
+                st = item_stats[si_id]
+                if qty <= 0:
+                    raise HTTPException(422, f"Quantity to refund must be at least 1 for {st['sale_item']['item_name']}.")
+                if qty > st["rem_qty"]:
+                    raise HTTPException(
+                        422,
+                        f"Cannot refund {qty} units of {st['sale_item']['item_name']}. Only {st['rem_qty']} remaining refundable."
+                    )
+                if qty == st["rem_qty"]:
+                    refund_amt = st["rem_amt"]
+                else:
+                    refund_amt = st["unit_paid"] * qty
+                items_to_refund.append({
+                    "sale_item_id": si_id,
+                    "quantity": qty,
+                    "amount_cents": refund_amt,
+                    "sale_item": st["sale_item"],
+                })
+
+        if not items_to_refund:
+            raise HTTPException(422, "No items selected for refund.")
+
+        total_refund_amount = sum(it["amount_cents"] for it in items_to_refund)
+        if total_refund_amount <= 0:
+            raise HTTPException(422, "Refund amount must be greater than 0.")
+
+        cashier_name = (data.cashier or "Staff").strip() or "Staff"
         now = ph_now().strftime("%Y-%m-%d %H:%M:%S")
+
         cursor = db.execute("""
-            INSERT INTO refunds (sale_id, amount_cents, method, reason, created_at)
-            VALUES (?, ?, ?, ?, ?)
-        """, (sale_id, amount, data.refund_method, reason, now))
-        if str(sale["kind"]).lower() == "membership":
-            db.execute(
-                "UPDATE memberships SET cancelled_at = ? WHERE sale_id = ? AND cancelled_at IS NULL",
-                (now, sale_id),
-            )
-        elif str(sale["kind"]).lower() == "trainer":
-            db.execute(
-                "UPDATE trainer_sessions SET cancelled_at = ? WHERE sale_id = ? AND cancelled_at IS NULL",
-                (now, sale_id),
-            )
-        return format_refund(db, cursor.lastrowid)
+            INSERT INTO refunds (sale_id, amount_cents, method, reason, cashier, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (sale_id, total_refund_amount, data.refund_method, reason, cashier_name, now))
+        refund_id = cursor.lastrowid
+
+        for it in items_to_refund:
+            si = it["sale_item"]
+            db.execute("""
+                INSERT INTO refund_items (refund_id, sale_item_id, product_id, item_name, quantity, amount_cents)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (refund_id, it["sale_item_id"], si["product_id"], si["item_name"], it["quantity"], it["amount_cents"]))
+
+            # Restock physical products
+            prod = db.execute("SELECT id, type, category, stock FROM products WHERE id = ?", (si["product_id"],)).fetchone()
+            if prod and (prod["type"] == "Product" or prod["category"] in ("Beverage", "Supplement", "Merchandise")):
+                if prod["stock"] is not None:
+                    db.execute("UPDATE products SET stock = stock + ? WHERE id = ?", (it["quantity"], prod["id"]))
+
+        new_total_ref = db.execute(
+            "SELECT COALESCE(SUM(amount_cents), 0) FROM refunds WHERE sale_id = ?", (sale_id,)
+        ).fetchone()[0]
+        if new_total_ref >= sale["total_cents"]:
+            if str(sale["kind"]).lower() == "membership":
+                db.execute(
+                    "UPDATE memberships SET cancelled_at = ? WHERE sale_id = ? AND cancelled_at IS NULL",
+                    (now, sale_id),
+                )
+            elif str(sale["kind"]).lower() == "trainer":
+                db.execute(
+                    "UPDATE trainer_sessions SET cancelled_at = ? WHERE sale_id = ? AND cancelled_at IS NULL",
+                    (now, sale_id),
+                )
+
+        return format_refund(db, refund_id)
 @app.get("/trainers")
 def list_trainers(status: str = "Active"):
     with connect() as db:
@@ -1905,11 +2206,12 @@ def sales_report(period: str = "daily"):
             product_cats = {"Beverage", "Supplement", "Merchandise"}
             for refund in refund_rows:
                 product_refund_cents += db.execute("""
-                    SELECT COALESCE(SUM(si.line_amount_cents), 0)
-                    FROM sale_items si
-                    WHERE si.sale_id = ? AND si.category IN
+                    SELECT COALESCE(SUM(ri.amount_cents), 0)
+                    FROM refund_items ri
+                    JOIN sale_items si ON si.id = ri.sale_item_id
+                    WHERE ri.refund_id = ? AND si.category IN
                           ('Beverage', 'Supplement', 'Merchandise')
-                """, (refund["sale_id"],)).fetchone()[0]
+                """, (refund["id"],)).fetchone()[0]
             tx_list = []
             if period == "daily":
                 for sale in sales:

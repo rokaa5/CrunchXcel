@@ -142,6 +142,73 @@ def backfill_membership_payments(db):
                     "UPDATE memberships SET amount_cents=?, created_at=? WHERE id=?",
                     (p["amount_cents"], p["created_at"], m["id"])
                 )
+def deduplicate_memberships(db):
+    """Keep the newest membership record per customer and plan, removing older duplicates."""
+    rows = db.execute("""
+        SELECT id, customer_id, plan FROM memberships
+        ORDER BY customer_id, plan, id DESC
+    """).fetchall()
+    seen = set()
+    to_delete = []
+    for r in rows:
+        plan_key = "Monthly" if r["plan"] in ("Monthly session", "Member session, monthly") else r["plan"]
+        key = (r["customer_id"], plan_key)
+        if key in seen:
+            to_delete.append(r["id"])
+        else:
+            seen.add(key)
+    if to_delete:
+        db.executemany("DELETE FROM memberships WHERE id = ?", [(i,) for i in to_delete])
+
+
+def migrate_refunds_table(db):
+    """Ensure refunds supports multiple partial refunds per sale, tracks cashier, and refund_items exists."""
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS refund_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            refund_id INTEGER NOT NULL,
+            sale_item_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            item_name TEXT NOT NULL,
+            quantity INTEGER NOT NULL CHECK(quantity >= 1),
+            amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0),
+            FOREIGN KEY(refund_id) REFERENCES refunds(id) ON DELETE CASCADE,
+            FOREIGN KEY(sale_item_id) REFERENCES sale_items(id)
+        );
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_refund_items_refund_id ON refund_items(refund_id)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_refund_items_sale_item_id ON refund_items(sale_item_id)")
+
+    add_column_if_missing(db, "refunds", "cashier", "TEXT NOT NULL DEFAULT 'Staff'")
+    add_column_if_missing(db, "products", "stock", "INTEGER DEFAULT NULL")
+    db.execute("UPDATE products SET stock = 100 WHERE type = 'Product' AND stock IS NULL")
+
+    schema_row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='refunds'").fetchone()
+    if schema_row and "sale_id INTEGER NOT NULL UNIQUE" in schema_row[0]:
+        db.execute("""
+            CREATE TABLE refunds_migration (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sale_id INTEGER NOT NULL,
+                amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+                method TEXT NOT NULL CHECK(method IN ('Cash', 'E-Wallet')),
+                reason TEXT NOT NULL,
+                cashier TEXT NOT NULL DEFAULT 'Staff',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(sale_id) REFERENCES sales(id)
+            )
+        """)
+        db.execute("""
+            INSERT INTO refunds_migration (id, sale_id, amount_cents, method, reason, cashier, created_at)
+            SELECT id, sale_id, amount_cents, method, reason, COALESCE(cashier, 'Staff'), created_at
+            FROM refunds
+        """)
+        db.execute("DROP TABLE refunds")
+        db.execute("ALTER TABLE refunds_migration RENAME TO refunds")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_refunds_created_at ON refunds(created_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_refunds_sale_id ON refunds(sale_id)")
+
+
+
 def ensure_daily_session_product(db):
     """Daily gym access has its own menu. Hide the two old catalog items and add one standard item.
     Old items are deactivated (not deleted) so existing purchases and receipts keep their references.
@@ -269,19 +336,22 @@ def initialize_database():
             check_in_at TEXT NOT NULL,
             used TEXT NOT NULL,
             sale_id INTEGER,
+            covered_by TEXT NOT NULL DEFAULT 'daily_session',
             FOREIGN KEY(customer_id) REFERENCES customers(id),
             FOREIGN KEY(sale_id) REFERENCES sales(id)
         );
         CREATE TABLE IF NOT EXISTS refunds (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sale_id INTEGER NOT NULL UNIQUE,
+            sale_id INTEGER NOT NULL,
             amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
             method TEXT NOT NULL CHECK(method IN ('Cash', 'E-Wallet')),
             reason TEXT NOT NULL,
+            cashier TEXT NOT NULL DEFAULT 'Staff',
             created_at TEXT NOT NULL,
             FOREIGN KEY(sale_id) REFERENCES sales(id)
         );
         CREATE INDEX IF NOT EXISTS idx_refunds_created_at ON refunds(created_at);
+        CREATE INDEX IF NOT EXISTS idx_refunds_sale_id ON refunds(sale_id);
         CREATE TABLE IF NOT EXISTS discount_rules (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             product_id INTEGER NOT NULL,
@@ -297,6 +367,7 @@ def initialize_database():
         migrate_sales_and_memberships(db)
         add_column_if_missing(db, "trainer_sessions", "session_label", "TEXT")
         add_column_if_missing(db, "trainer_sessions", "cancelled_at", "TEXT")
+        add_column_if_missing(db, "visits", "covered_by", "TEXT NOT NULL DEFAULT 'daily_session'")
         db.execute("""CREATE TABLE IF NOT EXISTS app_users (
             username TEXT PRIMARY KEY,
             password_hash TEXT NOT NULL,
@@ -315,3 +386,5 @@ def initialize_database():
         seed_default_trainers(db)
         seed_default_discount_rules(db)
         backfill_membership_payments(db)
+        deduplicate_memberships(db)
+        migrate_refunds_table(db)

@@ -30,7 +30,7 @@ def clean_name(raw_name: str) -> str:
     return re.sub(r"\s+", " ", raw_name.strip())
 def is_valid_name(raw_name: str) -> bool:
     name = clean_name(raw_name)
-    if not name or len(name) > 50:
+    if not name or len(name) < 2 or len(name) > 50:
         return False
     if not is_latin_letter(name[0]) or not is_latin_letter(name[-1]):
         return False
@@ -49,13 +49,15 @@ def is_valid_name(raw_name: str) -> bool:
 class AppBaseModel(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 class Customer(AppBaseModel):
-    first_name: str = Field(min_length=1, max_length=50)
-    last_name: str = Field(min_length=1, max_length=50)
+    first_name: str = Field(min_length=2, max_length=50)
+    last_name: str = Field(min_length=2, max_length=50)
     phone: str
     @field_validator("first_name", "last_name")
     @classmethod
     def validate_name(cls, v: str) -> str:
         v_clean = clean_name(v)
+        if len(v_clean) < 2:
+            raise ValueError("must be at least 2 characters")
         if len(v_clean) > 50:
             raise ValueError("must be 50 characters or fewer")
         if not is_valid_name(v_clean):
@@ -172,9 +174,17 @@ class DailySessionCreate(AppBaseModel):
     @classmethod
     def validate_payment_method(cls, v: str) -> str:
         return normalize_method(v)
+class RefundItemRequest(AppBaseModel):
+    sale_item_id: int = Field(gt=0)
+    quantity: int = Field(gt=0)
+
+
 class RefundCreate(AppBaseModel):
     reason: str = Field(min_length=3, max_length=250)
     refund_method: Literal["Cash", "E-Wallet"]
+    cashier: str = Field(default="Staff", min_length=1, max_length=100)
+    items: list[RefundItemRequest] | None = None
+
     @field_validator("refund_method", mode="before")
     @classmethod
     def validate_refund_method(cls, value: str) -> str:
